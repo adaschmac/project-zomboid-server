@@ -1,11 +1,210 @@
+from abc import abstractmethod
+import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+from typing import override
+import urllib.request
+import urllib.parse
 from pathlib import Path
 
 from utils import generate_symlink, setup_logger
 
+
+class ProjectZomboidModSource:
+    """Get the selected Workshop mods based on the `WORKSHOP_ITEMS` and `MODS` environment variables.
+
+    Responsibilities:
+        - Provide set of selected Steam Workshop items to download
+        - Provide set of configured mods
+    """
+
+    def get_selected_workshop_items(self) -> set[str]:
+        """Read and normalize selected Workshop IDs from the `WORKSHOP_ITEMS` environment variable.
+
+        The variable is expected to be a semicolon-separated list of numeric IDs.
+        Empty segments and surrounding whitespace are ignored.
+
+        Returns:
+            A set of Workshop IDs (strings).
+
+        """
+        raw = os.getenv("WORKSHOP_ITEMS") or ""
+        return {item.strip() for item in raw.split(";") if item.strip()}
+
+
+    def get_selected_active_mods(self) -> set[str]:
+        """Read and normalize selected active mods from the `MODS` environment variable.
+
+        The variable is expected to be a semicolon-separated list of mod names.
+        Empty segments and surrounding whitespace are ignored.
+
+        Returns:
+            A list of active mod names (strings).
+
+        """
+        raw = os.getenv("MODS") or ""
+        return {item.strip() for item in raw.split(";") if item.strip()}
+    
+
+class ProjectZomboidCollectionsModSource(ProjectZomboidModSource):
+    """Helper class to look up Workshop mods based on Collection IDs from the `WORKSHOP_COLLECTIONS` environment variable."""
+
+    # Base URL for Steam API queries
+    _steam_api: str = "https://api.steampowered.com"
+    
+    def __init__(self, logger: logging.Logger):
+        """Perform the Steam API lookup and cache the Workshop and Mod IDs referenced by the collections in the `WORKSHOP_COLLECTIONS` environment variable.
+
+        The variable is expected to be a semicolon-separated list of Collection IDs.
+        Empty segments and surrounding whitespace are ignored.
+        """
+        self.logger = logger
+        self.collection_ids = {item.strip() for item in os.getenv("WORKSHOP_COLLECTIONS", "").split(";") if item.strip()}
+
+        self._workshop_items = self._get_collection_details(self.collection_ids)
+        found_workshop_items = len(self._workshop_items)
+
+        # This will pull in the contents of the WORKSHOP_ITEMS into the set, which will then be queried for Mod IDs
+        self._workshop_items |= super(ProjectZomboidCollectionsModSource, self).get_selected_workshop_items()
+        extra_workshop_items = len(self._workshop_items) - found_workshop_items
+
+        # This will pull in the MODS env var, for manually selecting Mod IDs when the description does not contain it
+        self._active_mods = self._get_workshop_mods(self._workshop_items)
+        found_mods = len(self._active_mods)
+        
+        self._active_mods |= super(ProjectZomboidCollectionsModSource, self).get_selected_active_mods()
+        extra_mods = len(self._active_mods) - found_mods
+
+        collection_sz = len(self.collection_ids)
+        if collection_sz > 0:
+            extra_workshop_items_str = f" (+{extra_workshop_items} from environment variable)" if extra_workshop_items > 0 else ""
+            extra_mods_str = f" (+{extra_mods} from environment variable)" if extra_mods > 0 else ""
+            self.logger.info(f"Scanned {collection_sz} collection(s), found {found_workshop_items} Workshop IDs{extra_workshop_items_str}, mapped to {found_mods} mods{extra_mods_str}.")
+
+
+    def _get_collection_details(self, collection_ids: set[str]) -> set[str]:
+        """Get the set of Workshop items from a set of collections.
+        
+        https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetCollectionDetails
+        
+        Returns:
+            A list of workshop items.
+        """
+        if len(collection_ids) == 0:
+            return set()
+        
+        # Get collections as { "publishedfileids[0]": 123456, "publishedfileids[1]": 789012, ... }
+        raw_data = { f"publishedfileids[{i}]": int(item) for i, item in enumerate(collection_ids) }
+        raw_data["collectioncount"] = len(raw_data)
+
+        query_url = f"{self._steam_api}/ISteamRemoteStorage/GetCollectionDetails/v1/"
+        query_data = urllib.parse.urlencode(raw_data).encode('ascii')
+        
+        query_request = urllib.request.Request(query_url, data=query_data)
+
+        workshop_ids: set[str] = set()
+
+        with urllib.request.urlopen(query_request) as query_response:
+            if query_response.status == 200:
+                response_str = query_response.read().decode("utf-8")
+                json_response = json.loads(response_str)
+
+                try:
+                    for details in json_response["response"]["collectiondetails"]:
+                        if details["result"] != 1:
+                            self.logger.error(f"Could not get children of Collection ID {details["publishedfileid"]}")
+                            continue
+
+                        children = [x["publishedfileid"] for x in details["children"]]
+                        self.logger.debug(f"Collection ID {details["publishedfileid"]} contains {children!r}")
+                        workshop_ids.update(children)
+                except KeyError:
+                    self.logger.error(f"Malformed response when getting workshop items from collections: {response_str}")
+            else:
+                self.logger.error(f"URL request to get workshop items from collections returned status {query_response.status}.")
+    
+        return workshop_ids
+
+    def _get_workshop_mods(self, workshop_ids: set[str]) -> set[str]:
+        """Get a set of mod IDs provided by a set of workshop items.
+
+        https://partner.steamgames.com/doc/webapi/ISteamRemoteStorage#GetPublishedFileDetails
+
+        Returns:
+            A set of mod IDs.
+        """
+        if len(workshop_ids) == 0:
+            return set()
+        
+        # Get workshop IDs as { "publishedfileids[0]": 123456, "publishedfileids[1]": 789012, ... }
+        raw_data = { f"publishedfileids[{i}]": int(item) for i, item in enumerate(workshop_ids) }
+        raw_data["itemcount"] = len(raw_data)
+
+        query_url = f"{self._steam_api}/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+        query_data = urllib.parse.urlencode(raw_data).encode('ascii')
+
+        query_request = urllib.request.Request(query_url, data=query_data)
+
+        mod_ids: set[str] = set()
+
+        description_re = r"^Mod\s?ID(?P<id_is_plural>s?)\s*:\s*(?P<mod_id>[\w._&-]+)(?P<extra_chars>.*)$"
+        with urllib.request.urlopen(query_request) as query_response:
+            if query_response.status == 200:
+                response_str = query_response.read().decode("utf-8")
+                json_response = json.loads(response_str)
+
+                try:
+                    for details in json_response["response"]["publishedfiledetails"]:
+                        # Skip banned workshop items
+                        if details["banned"] != 0:
+                            self.logger.info(f"Workshop item '{details['title']}' ({details['publishedfileid']}) is banned: {details['ban_reason']}.")
+                            continue
+
+                        desc = details["description"].replace("\r", "")
+                        found_id = list(re.finditer(description_re, desc, flags=re.MULTILINE))
+
+                        if len(found_id) == 0:
+                            self.logger.error(f"Could not find Mod ID for workshop item {details['publishedfileid']}, description:\n{desc}")
+                            continue
+                        
+                        if len(found_id) > 1 or found_id[0].group("id_is_plural") != "" or found_id[0].group("extra_chars") != "":
+                            matches = [x.group(0) for x in found_id]
+                            self.logger.error(f"Workshop ID {details['publishedfileid']} '{details['title']}' corresponds to multiple Mod IDs or has incorrect Mod ID string, not auto-selecting. Add correct option to MODS environment variable.")
+                            self.logger.error(f"    Matched strings: {matches}")
+                            continue
+
+                        self.logger.debug(f"Workshop ID {details['publishedfileid']} '{details['title']}' corresponds to Mod ID {found_id[0].group("mod_id")}")
+
+                        mod_ids.add(found_id[0].group("mod_id"))
+                except KeyError:
+                    self.logger.error(f"Malformed response when getting mod IDs from workshop items: {response_str}")
+            else:
+                self.logger.error(f"URL request to get mod IDs from workshop items returned status {query_response.status}.")
+
+        return mod_ids
+
+    @override
+    def get_selected_workshop_items(self) -> set[str]:
+        """Return the Workshop IDs that are contained in the collections from the `WORKSHOP_COLLECTIONS` environment variable.
+
+        Returns:
+            A set of Workshop IDs (strings).
+        """
+        return self._workshop_items
+
+    @override
+    def get_selected_active_mods(self) -> set[str]:
+        """Return the Mod IDs that are contained in the collections from the `WORKSHOP_COLLECTIONS` environment variable.
+
+        Returns:
+            A list of active mod names (strings).
+
+        """
+        return self._active_mods
+    
 
 class ProjectZomboidWorkshopManager:
     """Manage Project Zomboid Steam Workshop mods for a dedicated server.
@@ -53,8 +252,11 @@ class ProjectZomboidWorkshopManager:
         self.steam_wk_game_folder = Path(self.steam_workshop_folder) / "content" / self.game_app_id
         self.server_workshop_folder = Path(server_folder) / "steamapps" / "workshop"
         self.server_wk_game_folder = self.server_workshop_folder / "content" / self.game_app_id
-        self.server_workshop_items: set[str] = self.get_selected_workshop_items()
-        self.active_mods: set[str] = self.get_selected_active_mods()
+
+        mod_source: ProjectZomboidModSource = ProjectZomboidCollectionsModSource(self.logger)
+        self.server_workshop_items: set[str] = mod_source.get_selected_workshop_items()
+        self.active_mods: set[str] = mod_source.get_selected_active_mods()
+        
         self.maps = set()
 
     @staticmethod
